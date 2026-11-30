@@ -1,0 +1,17 @@
+# macOS / editor noise
+.DS_Store
+
+# Rust build output
+app/target/
+
+# Workspace evaluation and agent artifacts
+/build-activity.log
+/craft.json
+/feed.json
+/usage.json
+/capture/
+/checks/
+/inbox/
+/investigation.cany/
+/pinned/
+/reference/

@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "move directions",
+      "group": "movement",
+      "value": "left, right, up, down",
+      "source": "function 0x1000080e0"
+    },
+    {
+      "name": "direction raw order",
+      "group": "movement",
+      "value": "left=0, right=1, up=2, down=3",
+      "source": "function 0x1000080e0"
+    },
+    {
+      "name": "default resizing mode",
+      "group": "sizing",
+      "value": "logical",
+      "source": "function 0x10000d7b4"
+    },
+    {
+      "name": "resizing modes",
+      "group": "sizing",
+      "value": "logical, relative, physical",
+      "source": "function 0x1000050a8"
+    },
+    {
+      "name": "keep window fully visible default",
+      "group": "sizing",
+      "value": true,
+      "source": "function 0x10000d7b4"
+    },
+    {
+      "name": "logical resize factor",
+      "group": "sizing",
+      "value": 1,
+      "unit": "x",
+      "source": "function 0x100005884"
+    },
+    {
+      "name": "relative resize width factor",
+      "group": "sizing",
+      "value": "destination visible width / source visible width",
+      "source": "function 0x100005884"
+    },
+    {
+      "name": "relative resize height factor",
+      "group": "sizing",
+      "value": "destination visible height / source visible height",
+      "source": "function 0x100005884"
+    },
+    {
+      "name": "physical resize factor",
+      "group": "sizing",
+      "value": "per axis: (source physical mm / source points) / (destination physical mm / destination points); physicalSize is CGDisplayScreenSize swapped by CGDisplayRotation",
+      "source": "functions 0x100005884 and 0x10000417c"
+    },
+    {
+      "name": "minimum window dimension",
+      "group": "sizing",
+      "value": "1 point, applied only when keep fully visible is on",
+      "source": "function 0x100005884"
+    },
+    {
+      "name": "position mapping",
+      "group": "movement",
+      "value": "map the window interval into the destination visible frame preserving free-travel fraction",
+      "source": "function 0x100004cdc"
+    },
+    {
+      "name": "off-screen edge mapping",
+      "group": "movement",
+      "value": "low edge: c0 - ((b0-a0)/width)*size; high edge: c1 - (1-((a1-b1)/width))*size",
+      "source": "function 0x100004fdc at 0x100005054 and 0x100005008"
+    },
+    {
+      "name": "spanning window mapping",
+      "group": "movement",
+      "value": "map by the window centre and subtract half the new size",
+      "source": "function 0x100004fdc"
+    },
+    {
+      "name": "keep visible clamp",
+      "group": "movement",
+      "value": "when on: size = min(max(size,1), destination visible); origin = min(max(origin, low), high - size), in that order",
+      "source": "functions 0x100004cdc and 0x100005884"
+    },
+    {
+      "name": "source display rule",
+      "group": "displays",
+      "value": "first display in NSScreen.screens order whose frame contains (window midX, window minY); else largest intersection area with the display frame",
+      "source": "functions 0x100017304 and 0x10000417c"
+    },
+    {
+      "name": "target display rule",
+      "group": "displays",
+      "value": "nearest display centre in the requested direction with perpendicular overlap; displays with the source frame are excluded",
+      "source": "function 0x1000044cc and 0x1000049a0"
+    },
+    {
+      "name": "no destination behaviour",
+      "group": "displays",
+      "value": "do nothing when no display is in that direction",
+      "source": "function 0x1000044cc"
+    },
+    {
+      "name": "display coordinate space",
+      "group": "displays",
+      "value": "top-left origin, y grows downward",
+      "source": "function 0x1000049a0"
+    },
+    {
+      "name": "fullscreen transition checks",
+      "group": "fullscreen",
+      "value": 20,
+      "unit": "checks",
+      "source": "function 0x100017ca8"
+    },
+    {
+      "name": "fullscreen transition interval",
+      "group": "fullscreen",
+      "value": 0.05,
+      "unit": "seconds",
+      "source": "functions 0x100017ca8 and constants 0x10001ea48-0x10001ea50"
+    },
+    {
+      "name": "fullscreen transition timeout",
+      "group": "fullscreen",
+      "value": 1.0,
+      "unit": "seconds",
+      "source": "function 0x100017ca8"
+    },
+    {
+      "name": "non-resizable move steps",
+      "group": "movement",
+      "value": 10,
+      "unit": "steps",
+      "source": "function 0x100016fe8 (0.01 / 0.001)"
+    },
+    {
+      "name": "non-resizable move step interval",
+      "group": "movement",
+      "value": 0.001,
+      "unit": "seconds",
+      "source": "constants 0x10001ea58 and 0x10001ea60"
+    },
+    {
+      "name": "non-resizable move tolerance",
+      "group": "movement",
+      "value": 1.0,
+      "unit": "points",
+      "source": "function 0x100016fe8"
+    },
+    {
+      "name": "default global shortcuts",
+      "group": "controls",
+      "value": "none",
+      "source": "function 0x10001090c"
+    },
+    {
+      "name": "shortcut storage key",
+      "group": "controls",
+      "value": "WindowShiftBindings",
+      "source": "function 0x10001090c"
+    },
+    {
+      "name": "start at login default",
+      "group": "settings",
+      "value": false,
+      "source": "function 0x10000d7b4"
+    },
+    {
+      "name": "accessibility requirement",
+      "group": "settings",
+      "value": "AXIsProcessTrusted must be true to move other apps' windows",
+      "source": "function 0x10000e2f4"
+    },
+    {
+      "name": "our default shortcut modifier",
+      "group": "controls",
+      "value": "Control+Option",
+      "estimated": true,
+      "source": "extension"
+    },
+    {
+      "name": "our added layouts",
+      "group": "movement",
+      "value": "left half, right half, top half, bottom half, maximize, center, fill screen, next display, previous display, restore",
+      "estimated": true,
+      "source": "extension"
+    },
+    {
+      "name": "our window",
+      "group": "appearance",
+      "value": "normal desktop window",
+      "estimated": true,
+      "source": "extension; original was menu-bar-only"
+    }
+  ]
+}
