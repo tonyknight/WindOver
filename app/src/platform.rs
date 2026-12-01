@@ -8,13 +8,18 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use objc::declare::ClassDecl;
 use objc::runtime::{Class, Object, Sel};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::model::{Action, Display, Point, Rect, Shortcut, Size};
+use crate::model::{
+    arrange_frame, display_for_window, move_to_display, next_display, target_display, Action,
+    Display, Point, Rect, ResizeMode, Shortcut, Size,
+};
 
 // ---------------------------------------------------------------------------
 // CoreFoundation
@@ -27,6 +32,32 @@ type CFArrayRef = *const c_void;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 const BUNDLE_ID: &str = "com.qroma.windover";
+
+const MENU_ACTION_BASE: isize = 100;
+const MENU_OPEN_CONTROL: isize = 200;
+const MENU_OPEN_SHORTCUTS: isize = 201;
+const MENU_OPEN_SETTINGS: isize = 202;
+const MENU_OPEN_ABOUT: isize = 203;
+const MENU_QUIT: isize = 300;
+const NS_COMMAND_MODIFIER: usize = 1 << 20;
+const TAB_NONE: usize = usize::MAX;
+
+/// Settings used by menu-bar actions, kept in sync by `WindOverApp`.
+static MENUBAR_SETTINGS: Mutex<(ResizeMode, bool)> = Mutex::new((ResizeMode::Logical, true));
+static MENU_LAST_FRAME: Mutex<Option<MenuRestore>> = Mutex::new(None);
+static LAST_EXTERNAL_PID: AtomicI32 = AtomicI32::new(0);
+static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
+static REQUESTED_TAB: AtomicUsize = AtomicUsize::new(TAB_NONE);
+static STATUS_ITEM_TARGET: AtomicUsize = AtomicUsize::new(0);
+static STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
+static MENUBAR_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct MenuRestore {
+    pid: i32,
+    cg_id: u32,
+    frame: Rect,
+}
 
 /// Layout-compatible opaque mirrors of CoreFoundation's callback tables.
 /// Only their addresses are ever passed to `CFDictionaryCreate`; the fields
@@ -532,6 +563,7 @@ pub fn frontmost_external_app() -> Option<(i32, String)> {
         if pid == our_pid() || pid <= 0 {
             return None;
         }
+        LAST_EXTERNAL_PID.store(pid, Ordering::Relaxed);
         let name: *mut Object = msg_send![front, localizedName];
         Some((pid, ns_string_to_string(name).unwrap_or_else(|| "Application".to_string())))
     }
@@ -658,6 +690,7 @@ struct CGRect {
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     fn objc_msgSend();
+    fn NSBeep();
 }
 
 fn msg_send_rect(obj: *mut Object, sel: Sel) -> CGRect {
@@ -812,7 +845,7 @@ pub fn set_login_item(enabled: bool) -> Result<(), String> {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{BUNDLE_ID}</string>
-  <key>ProgramArguments</key><array><string>{}</string></array>
+  <key>ProgramArguments</key><array><string>{}</string><string>--background</string></array>
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Interactive</string>
 </dict>
@@ -848,6 +881,514 @@ pub fn config_path() -> PathBuf {
         .join("Library/Application Support/WindOver")
         .join("config.json")
 }
+
+// ---------------------------------------------------------------------------
+// Menu bar
+// ---------------------------------------------------------------------------
+
+pub fn set_menubar_settings(mode: ResizeMode, keep_visible: bool) {
+    if let Ok(mut settings) = MENUBAR_SETTINGS.lock() {
+        *settings = (mode, keep_visible);
+    }
+}
+
+pub fn set_window_visible(visible: bool) {
+    WINDOW_VISIBLE.store(visible, Ordering::SeqCst);
+}
+
+pub fn take_requested_tab() -> Option<usize> {
+    let tab = REQUESTED_TAB.swap(TAB_NONE, Ordering::SeqCst);
+    if tab == TAB_NONE {
+        None
+    } else {
+        Some(tab)
+    }
+}
+
+fn menu_target_pid() -> Option<i32> {
+    if let Some((pid, _)) = frontmost_external_app() {
+        return Some(pid);
+    }
+    let pid = LAST_EXTERNAL_PID.load(Ordering::Relaxed);
+    if pid > 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+fn action_tag(action: Action) -> isize {
+    let index = Action::ALL
+        .iter()
+        .position(|candidate| *candidate == action)
+        .unwrap_or(0);
+    MENU_ACTION_BASE + index as isize
+}
+
+fn restore_background_frame() -> Result<(), String> {
+    let saved = {
+        let guard = MENU_LAST_FRAME
+            .lock()
+            .map_err(|_| "Cannot read the restore frame".to_string())?;
+        (*guard).ok_or_else(|| "Nothing to restore yet".to_string())?
+    };
+
+    let window = active_window(saved.pid)
+        .filter(|window| saved.cg_id == 0 || window.cg_id == saved.cg_id)
+        .or_else(|| {
+            list_windows().into_iter().find(|window| {
+                window.pid == saved.pid && (saved.cg_id == 0 || window.cg_id == saved.cg_id)
+            })
+        });
+    let Some(window) = window else {
+        return Err("That window is no longer open".to_string());
+    };
+
+    window.apply_frame(saved.frame)?;
+    if let Ok(mut guard) = MENU_LAST_FRAME.lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+/// Run an action without depending on the egui window being visible. Used by
+/// the status-bar menu and by global shortcuts while the panel is hidden.
+fn perform_background_action(action: Action) -> Result<(), String> {
+    if action == Action::Restore {
+        return restore_background_frame();
+    }
+
+    let pid = menu_target_pid().ok_or_else(|| "No active application".to_string())?;
+    let window = active_window(pid).ok_or_else(|| "No active window".to_string())?;
+    let displays = displays();
+    if displays.is_empty() {
+        return Err("No displays were found".to_string());
+    }
+    let source = display_for_window(window.frame, &displays)
+        .ok_or_else(|| "That window is not on a known display".to_string())?;
+
+    let (mode, keep_visible) = *MENUBAR_SETTINGS
+        .lock()
+        .map_err(|_| "Cannot read the menu settings".to_string())?;
+    let effective_mode = if window.can_resize() {
+        mode
+    } else {
+        ResizeMode::Logical
+    };
+
+    let new_frame = if let Some(direction) = action.direction() {
+        let target = target_display(source, direction, &displays)
+            .ok_or_else(|| "No display in that direction".to_string())?;
+        move_to_display(
+            window.frame,
+            &displays[source],
+            &displays[target],
+            effective_mode,
+            keep_visible,
+        )
+    } else if matches!(action, Action::NextDisplay | Action::PreviousDisplay) {
+        let target = next_display(source, &displays, action == Action::NextDisplay)
+            .ok_or_else(|| "No other display is available".to_string())?;
+        move_to_display(
+            window.frame,
+            &displays[source],
+            &displays[target],
+            ResizeMode::Logical,
+            keep_visible,
+        )
+    } else {
+        arrange_frame(action, window.frame, &displays[source])
+            .ok_or_else(|| "That action does not apply to a window".to_string())?
+    };
+
+    let restore = MenuRestore {
+        pid: window.pid,
+        cg_id: window.cg_id,
+        frame: window.frame,
+    };
+    window.apply_frame(new_frame)?;
+    if let Ok(mut guard) = MENU_LAST_FRAME.lock() {
+        *guard = Some(restore);
+    }
+    Ok(())
+}
+
+pub fn set_activation_policy(regular: bool) {
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            // 0 = regular (Dock icon + focus), 1 = accessory (menu bar only).
+            let policy = if regular { 0usize } else { 1usize };
+            let _: bool = msg_send![app, setActivationPolicy: policy];
+        }
+    }
+}
+
+pub fn hide_main_window() {
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let windows: *mut Object = msg_send![app, windows];
+        if windows.is_null() {
+            return;
+        }
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut Object = msg_send![windows, objectAtIndex: index];
+            if window.is_null() {
+                continue;
+            }
+            let title: *mut Object = msg_send![window, title];
+            if ns_string_to_string(title).as_deref() == Some("WindOver") {
+                let _: () = msg_send![window, orderOut: std::ptr::null_mut::<Object>()];
+                return;
+            }
+        }
+    }
+}
+
+fn show_main_window() {
+    unsafe {
+        set_activation_policy(true);
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+
+        let windows: *mut Object = msg_send![app, windows];
+        if windows.is_null() {
+            return;
+        }
+
+        let count: usize = msg_send![windows, count];
+        let mut window: *mut Object = std::ptr::null_mut();
+        for index in 0..count {
+            let candidate: *mut Object = msg_send![windows, objectAtIndex: index];
+            if candidate.is_null() {
+                continue;
+            }
+            let title: *mut Object = msg_send![candidate, title];
+            if ns_string_to_string(title).as_deref() == Some("WindOver") {
+                window = candidate;
+                break;
+            }
+        }
+        if window.is_null() {
+            window = msg_send![app, mainWindow];
+        }
+        if window.is_null() {
+            window = msg_send![app, keyWindow];
+        }
+        if window.is_null() && count > 0 {
+            window = msg_send![windows, objectAtIndex: 0usize];
+        }
+        if !window.is_null() {
+            let _: () = msg_send![window, deminiaturize: std::ptr::null_mut::<Object>()];
+            let _: () =
+                msg_send![window, makeKeyAndOrderFront: std::ptr::null_mut::<Object>()];
+        }
+        activate_application();
+    }
+}
+
+fn request_tab(tab: usize) {
+    REQUESTED_TAB.store(tab, Ordering::SeqCst);
+    WINDOW_VISIBLE.store(true, Ordering::SeqCst);
+    show_main_window();
+
+    // Let the status menu finish closing before asking for focus again.
+    unsafe {
+        let target = STATUS_ITEM_TARGET.load(Ordering::SeqCst) as *mut Object;
+        if !target.is_null() {
+            let _: () = msg_send![class!(NSTimer),
+                scheduledTimerWithTimeInterval: 0.15f64
+                target: target
+                selector: sel!(activateApp:)
+                userInfo: std::ptr::null_mut::<Object>()
+                repeats: false];
+        }
+    }
+}
+
+fn quit_app() {
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            let _: () = msg_send![app, terminate: std::ptr::null_mut::<Object>()];
+        }
+    }
+}
+
+fn beep() {
+    unsafe { NSBeep() };
+}
+
+fn activate_application() {
+    unsafe {
+        let running: *mut Object = msg_send![class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: our_pid()];
+        if !running.is_null() {
+            // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps
+            let _: bool = msg_send![running, activateWithOptions: 3usize];
+        }
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        }
+    }
+}
+
+extern "C" fn activate_app(_this: &Object, _cmd: Sel, _timer: *mut Object) {
+    activate_application();
+}
+
+extern "C" fn menu_action(_this: &Object, _cmd: Sel, sender: *mut Object) {
+    let tag: isize = unsafe { msg_send![sender, tag] };
+    if (MENU_ACTION_BASE..MENU_ACTION_BASE + Action::ALL.len() as isize).contains(&tag) {
+        let action = Action::ALL[(tag - MENU_ACTION_BASE) as usize];
+        if let Err(error) = perform_background_action(action) {
+            eprintln!("WindOver menu: {error}");
+            beep();
+        }
+        return;
+    }
+
+    match tag {
+        MENU_OPEN_CONTROL => request_tab(0),
+        MENU_OPEN_SHORTCUTS => request_tab(1),
+        MENU_OPEN_SETTINGS => request_tab(2),
+        MENU_OPEN_ABOUT => request_tab(3),
+        MENU_QUIT => quit_app(),
+        _ => {}
+    }
+}
+
+fn menu_target_class() -> &'static Class {
+    if let Some(class) = Class::get("WindOverMenuTarget") {
+        return class;
+    }
+    let superclass = class!(NSObject);
+    let mut declaration = ClassDecl::new("WindOverMenuTarget", superclass)
+        .expect("WindOverMenuTarget could not be declared");
+    unsafe {
+        declaration.add_method(
+            sel!(handleMenu:),
+            menu_action as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        declaration.add_method(
+            sel!(activateApp:),
+            activate_app as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        declaration.add_method(
+            sel!(installStatus:),
+            install_status as extern "C" fn(&Object, Sel, *mut Object),
+        );
+    }
+    declaration.register()
+}
+
+unsafe fn new_menu(title: &str) -> *mut Object {
+    let title = ns_string(title);
+    let menu: *mut Object = msg_send![class!(NSMenu), alloc];
+    let menu: *mut Object = msg_send![menu, initWithTitle: title];
+    let _: () = msg_send![title, release];
+    menu
+}
+
+unsafe fn add_action_item(menu: *mut Object, title: &str, action: Action, target: *mut Object) {
+    let title = ns_string(title);
+    let empty = ns_string("");
+    let item: *mut Object = msg_send![class!(NSMenuItem), alloc];
+    let item: *mut Object = msg_send![item,
+        initWithTitle: title
+        action: sel!(handleMenu:)
+        keyEquivalent: empty];
+    let _: () = msg_send![item, setTarget: target];
+    let _: () = msg_send![item, setTag: action_tag(action)];
+    let _: () = msg_send![menu, addItem: item];
+    let _: () = msg_send![item, release];
+    let _: () = msg_send![title, release];
+    let _: () = msg_send![empty, release];
+}
+
+unsafe fn add_command_item(
+    menu: *mut Object,
+    title: &str,
+    command: isize,
+    key: &str,
+    modifiers: usize,
+    target: *mut Object,
+) {
+    let title = ns_string(title);
+    let key = ns_string(key);
+    let item: *mut Object = msg_send![class!(NSMenuItem), alloc];
+    let item: *mut Object = msg_send![item,
+        initWithTitle: title
+        action: sel!(handleMenu:)
+        keyEquivalent: key];
+    let _: () = msg_send![item, setTarget: target];
+    let _: () = msg_send![item, setTag: command];
+    if !key.is_null() {
+        let length: usize = msg_send![key, length];
+        if length > 0 {
+            let _: () = msg_send![item, setKeyEquivalentModifierMask: modifiers];
+        }
+    }
+    let _: () = msg_send![menu, addItem: item];
+    let _: () = msg_send![item, release];
+    let _: () = msg_send![title, release];
+    let _: () = msg_send![key, release];
+}
+
+unsafe fn add_submenu(menu: *mut Object, title: &str, submenu: *mut Object) {
+    let item: *mut Object = msg_send![class!(NSMenuItem), alloc];
+    let item: *mut Object = msg_send![item, init];
+    let title = ns_string(title);
+    let _: () = msg_send![item, setTitle: title];
+    let _: () = msg_send![item, setSubmenu: submenu];
+    let _: () = msg_send![menu, addItem: item];
+    let _: () = msg_send![item, release];
+    let _: () = msg_send![title, release];
+}
+
+unsafe fn add_separator(menu: *mut Object) {
+    let item: *mut Object = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![menu, addItem: item];
+}
+
+fn menu_target() -> *mut Object {
+    let existing = STATUS_ITEM_TARGET.load(Ordering::SeqCst) as *mut Object;
+    if !existing.is_null() {
+        return existing;
+    }
+    unsafe {
+        let target: *mut Object = msg_send![menu_target_class(), new];
+        if !target.is_null() {
+            STATUS_ITEM_TARGET.store(target as usize, Ordering::SeqCst);
+        }
+        target
+    }
+}
+
+fn create_status_item() {
+    if MENUBAR_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    unsafe {
+        let target = STATUS_ITEM_TARGET.load(Ordering::SeqCst) as *mut Object;
+        if target.is_null() {
+            return;
+        }
+
+        let bar: *mut Object = msg_send![class!(NSStatusBar), systemStatusBar];
+        if bar.is_null() {
+            eprintln!("WindOver: NSStatusBar is unavailable");
+            return;
+        }
+        let status: *mut Object = msg_send![bar, statusItemWithLength: -1.0f64];
+        if status.is_null() {
+            eprintln!("WindOver: could not create the status item");
+            return;
+        }
+        let retained: *mut Object = msg_send![status, retain];
+        STATUS_ITEM.store(retained as usize, Ordering::SeqCst);
+
+        let button: *mut Object = msg_send![status, button];
+        let symbol = ns_string("rectangle.on.rectangle");
+        let description = ns_string("WindOver");
+        let image: *mut Object = msg_send![class!(NSImage),
+            imageWithSystemSymbolName: symbol
+            accessibilityDescription: description];
+        let _: () = msg_send![symbol, release];
+        let _: () = msg_send![description, release];
+        if !image.is_null() {
+            let _: () = msg_send![image, setTemplate: true];
+            let _: () = msg_send![button, setImage: image];
+        } else {
+            let title = ns_string("W");
+            let _: () = msg_send![button, setTitle: title];
+            let _: () = msg_send![title, release];
+        }
+        let tooltip = ns_string("WindOver — window control");
+        let _: () = msg_send![button, setToolTip: tooltip];
+        let _: () = msg_send![tooltip, release];
+
+        let menu = new_menu("WindOver");
+        let _: () = msg_send![menu, setAutoenablesItems: false];
+
+        add_action_item(menu, "Left Half", Action::LeftHalf, target);
+        add_action_item(menu, "Right Half", Action::RightHalf, target);
+        add_action_item(menu, "Maximize", Action::Maximize, target);
+        add_separator(menu);
+
+        let send = new_menu("Send to Display");
+        add_action_item(send, "Left Screen", Action::MoveLeft, target);
+        add_action_item(send, "Right Screen", Action::MoveRight, target);
+        add_action_item(send, "Upper Screen", Action::MoveUp, target);
+        add_action_item(send, "Lower Screen", Action::MoveDown, target);
+        add_separator(send);
+        add_action_item(send, "Next Display", Action::NextDisplay, target);
+        add_action_item(send, "Previous Display", Action::PreviousDisplay, target);
+        add_submenu(menu, "Send to Display", send);
+        let _: () = msg_send![send, release];
+
+        let layouts = new_menu("More Layouts");
+        add_action_item(layouts, "Top Half", Action::TopHalf, target);
+        add_action_item(layouts, "Bottom Half", Action::BottomHalf, target);
+        add_action_item(layouts, "Center", Action::Center, target);
+        add_action_item(layouts, "Fill Screen", Action::FillScreen, target);
+        add_submenu(menu, "More Layouts", layouts);
+        let _: () = msg_send![layouts, release];
+
+        add_action_item(menu, "Restore Last Frame", Action::Restore, target);
+        add_separator(menu);
+
+        add_command_item(menu, "Open WindOver", MENU_OPEN_CONTROL, "", 0, target);
+        add_command_item(menu, "Shortcuts…", MENU_OPEN_SHORTCUTS, "", 0, target);
+        add_command_item(
+            menu,
+            "Settings…",
+            MENU_OPEN_SETTINGS,
+            ",",
+            NS_COMMAND_MODIFIER,
+            target,
+        );
+        add_command_item(menu, "About WindOver", MENU_OPEN_ABOUT, "", 0, target);
+        add_separator(menu);
+        add_command_item(menu, "Quit WindOver", MENU_QUIT, "q", NS_COMMAND_MODIFIER, target);
+
+        let _: () = msg_send![status, setMenu: menu];
+        let _: () = msg_send![menu, release];
+    }
+}
+
+/// Create the status-bar item once the application has finished launching.
+/// Building it from `WindOverApp::new` is too early for AppKit to lay the item
+/// out, which leaves an invisible zero-height status button.
+pub fn install_status_item() {
+    let target = menu_target();
+    if target.is_null() {
+        eprintln!("WindOver: could not create the status menu target");
+        return;
+    }
+    unsafe {
+        let _: () = msg_send![class!(NSTimer),
+            scheduledTimerWithTimeInterval: 0.5f64
+            target: target
+            selector: sel!(installStatus:)
+            userInfo: std::ptr::null_mut::<Object>()
+            repeats: false];
+    }
+}
+
+extern "C" fn install_status(_this: &Object, _cmd: Sel, _timer: *mut Object) {
+    create_status_item();
+}
+
 
 // ---------------------------------------------------------------------------
 // Carbon global hotkeys
@@ -937,8 +1478,16 @@ unsafe extern "C" fn hotkey_handler(
             .ok()
             .and_then(|v| v.get(hotkey.id as usize).copied())
         {
-            if let Ok(mut q) = HOTKEY_QUEUE.lock() {
-                q.push(action);
+            // With the panel open the UI polls this queue and can also update
+            // its status line. With the panel closed there may be no egui
+            // frames at all, so act immediately.
+            if WINDOW_VISIBLE.load(Ordering::SeqCst) {
+                if let Ok(mut q) = HOTKEY_QUEUE.lock() {
+                    q.push(action);
+                }
+            } else if let Err(error) = perform_background_action(action) {
+                eprintln!("WindOver hotkey: {error}");
+                beep();
             }
         }
         0

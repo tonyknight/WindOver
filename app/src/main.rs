@@ -191,6 +191,8 @@ struct WindOverApp {
 
     screenshot: Option<ScreenshotJob>,
     frame_count: u64,
+    window_visible: bool,
+    initial_hide: bool,
 }
 
 impl WindOverApp {
@@ -198,10 +200,16 @@ impl WindOverApp {
         cc: &eframe::CreationContext<'_>,
         screenshot: Option<PathBuf>,
         initial_external: Option<(i32, String)>,
+        start_hidden: bool,
     ) -> Self {
         install_style(&cc.egui_ctx);
+        platform::set_window_visible(!start_hidden);
+        if screenshot.is_none() {
+            platform::set_activation_policy(!start_hidden);
+        }
 
         let cfg = load_config();
+        platform::set_menubar_settings(cfg.resize_mode, cfg.keep_visible);
         let mut hotkeys = HotkeyManager::new();
         let bindings: Vec<(Action, Shortcut)> = cfg.shortcuts.clone();
         let hotkey_errors = if screenshot.is_none() {
@@ -217,6 +225,7 @@ impl WindOverApp {
         let displays = platform::displays();
         let trusted = platform::is_trusted();
         let last_external = initial_external.or_else(platform::frontmost_external_app);
+        let is_screenshot = screenshot.is_some();
         let mut app = Self {
             displays,
             windows: Vec::new(),
@@ -251,8 +260,18 @@ impl WindOverApp {
                 done: false,
             }),
             frame_count: 0,
+            window_visible: !start_hidden,
+            initial_hide: start_hidden,
         };
         app.refresh_all();
+        if !is_screenshot {
+            platform::install_status_item();
+        }
+        if start_hidden {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            platform::hide_main_window();
+        }
         app
     }
 
@@ -305,6 +324,7 @@ impl WindOverApp {
     }
 
     fn save_settings(&mut self) {
+        platform::set_menubar_settings(self.resize_mode, self.keep_visible);
         let cfg = ConfigFile {
             resize_mode: self.resize_mode,
             keep_visible: self.keep_visible,
@@ -550,6 +570,20 @@ impl WindOverApp {
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
 
+        if let Some(tab) = platform::take_requested_tab() {
+            self.tab = match tab {
+                1 => Tab::Shortcuts,
+                2 => Tab::Settings,
+                3 => Tab::About,
+                _ => Tab::Control,
+            };
+            self.window_visible = true;
+            platform::set_window_visible(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.refresh_all();
+        }
+
         if now.duration_since(self.last_external_check) > Duration::from_millis(700) {
             self.last_external_check = now;
             if let Some((pid, name)) = platform::frontmost_external_app() {
@@ -694,13 +728,36 @@ impl WindOverApp {
 impl eframe::App for WindOverApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_count += 1;
-        if self.screenshot.is_some() {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(40));
+
+        if self.initial_hide {
+            self.initial_hide = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            platform::hide_main_window();
+            self.window_visible = false;
+            platform::set_window_visible(false);
+        }
+
+        if self.screenshot.is_none() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_visible = false;
+                platform::set_window_visible(false);
+                platform::set_activation_policy(false);
+                return;
+            }
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            platform::set_window_visible(self.window_visible && !minimized);
         }
 
         self.tick(ctx);
+
+        if self.screenshot.is_some() {
+            ctx.request_repaint();
+        } else if self.window_visible {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+
         self.top_bar(ctx);
         self.tab_bar(ctx);
         self.central(ctx);
@@ -2439,7 +2496,7 @@ impl WindOverApp {
                                         self.set_status(
                                             StatusKind::Good,
                                             if login {
-                                                "WindOver will open at login."
+                                                "WindOver will start in the menu bar at login."
                                             } else {
                                                 "WindOver will not open at login."
                                             },
@@ -2451,7 +2508,7 @@ impl WindOverApp {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new("Open at login").size(12.5).color(TEXT));
                                 ui.label(
-                                    RichText::new("Adds a small login item for this app.")
+                                    RichText::new("Starts WindOver in the menu bar at login.")
                                         .size(10.5)
                                         .color(MUTED),
                                 );
@@ -2640,7 +2697,7 @@ impl WindOverApp {
                         card_title(ui, "Known limits", "");
                         ui.add_space(4.0);
                         for line in [
-                            "The original was menu-bar only; this build is a normal window.",
+                            "WindOver lives in the menu bar; closing this window hides it and keeps shortcuts active.",
                             "Moving other apps needs Accessibility permission, which macOS can reset after a rebuild.",
                             "There is no automatic update checker or network connection.",
                         ] {
@@ -2671,7 +2728,7 @@ impl WindOverApp {
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(
-                                "The original was a menu-bar-only utility with no main window and no shortcuts assigned by default. This build is a normal window with defaults and extra actions.",
+                                "The original was menu-bar only. This build keeps the menu bar and adds a main window for control, shortcuts and settings.",
                             )
                             .size(10.5)
                             .color(FAINT),
@@ -2827,6 +2884,8 @@ fn parse_screenshot_arg() -> Option<PathBuf> {
 
 fn main() {
     let screenshot = parse_screenshot_arg();
+    let background = std::env::args().any(|arg| arg == "--background");
+    let start_hidden = background && screenshot.is_none();
     let icon = Arc::new(app_icon());
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
@@ -2834,7 +2893,8 @@ fn main() {
         .with_min_inner_size([940.0, 700.0])
         .with_title("WindOver")
         .with_icon(icon)
-        .with_active(screenshot.is_none());
+        .with_visible(!start_hidden)
+        .with_active(!start_hidden && screenshot.is_none());
     #[cfg(target_os = "windows")]
     {
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
@@ -2854,8 +2914,9 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
-        options.event_loop_builder = Some(Box::new(|builder| {
-            builder.with_activate_ignoring_other_apps(false);
+        let activate_on_launch = !start_hidden;
+        options.event_loop_builder = Some(Box::new(move |builder| {
+            builder.with_activate_ignoring_other_apps(activate_on_launch);
         }));
     }
 
@@ -2868,6 +2929,7 @@ fn main() {
                 cc,
                 screenshot.clone(),
                 initial_external.clone(),
+                start_hidden,
             )))
         }),
     );

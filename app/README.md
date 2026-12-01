@@ -13,6 +13,16 @@ On first launch, click **Request access**, then turn WindOver on under
 System Settings → Privacy & Security → Accessibility. macOS requires this before
 any app can read or move other apps' windows.
 
+WindOver runs as a menu-bar utility. Closing the main window hides it instead
+of quitting; the menu bar icon stays available and global shortcuts keep
+working. The menu bar menu has quick half-screen/maximize actions, display
+moves, more layouts, restore, and shortcuts. It deliberately omits the Displays
+map. **Settings…** opens the main window directly on the Settings tab.
+**Open WindOver** opens the full Control tab, including Displays.
+
+If you use a menu-bar manager such as Dimble, allow WindOver there; otherwise it
+may hide the new menu-bar item.
+
 If the banner still says permission is needed even though WindOver is already
 enabled in System Settings, the saved grant belongs to an older build. Open
 **Settings → Accessibility** in the app and use **Repair permission…**, then
@@ -60,5 +70,8 @@ It draws about 120 frames, writes the PNG and exits.
 ## Notes
 
 - Settings live in `~/Library/Application Support/WindOver/config.json`.
-- The original was a menu-bar-only utility; this build uses a normal window.
+- The original was menu-bar only; this build keeps a menu-bar item and adds a main window for control and settings.
+- The Dock icon appears only while the main window is open; closing it returns to menu-bar-only mode.
+- Closing the main window hides it; the app stays running in the menu bar.
+- If **Open at login** is enabled, the app starts hidden in the menu bar.
 - No network calls, accounts or update checker.
